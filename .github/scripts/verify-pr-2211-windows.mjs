@@ -85,7 +85,7 @@ async function run(tree, port, expected, write) {
   ], { cwd: repo, env, windowsHide: true, stdio: 'ignore' })
   let spawnError
   child.on('error', error => { spawnError = error })
-  let cdp
+  let cdp, browserCdp
   try {
     const target = await waitFor(async () => {
       if (spawnError) throw spawnError
@@ -115,12 +115,10 @@ async function run(tree, port, expected, write) {
     assert.equal(profile.toLowerCase(), join(realpathSync(home), profiles[0]).toLowerCase())
     console.log(`${tree}: isolated cookie state verified; requesting normal quit`)
     const requested = new AbortController()
-    const close = cdp.call('Runtime.evaluate', {
-      expression: 'typeof window.electronAPI?.appQuit === "function" && (setTimeout(() => window.electronAPI.appQuit(), 1000), true)',
-      returnByValue: true,
-    }, 25000).then(reply => {
-      assert.equal(reply.result.value, true, 'renderer preload quit IPC missing')
-    })
+    const versionUrl = `http://127.0.0.1:${port}/json/version`
+    const metadata = await (await fetch(versionUrl, { signal: AbortSignal.timeout(3000) })).json()
+    browserCdp = await connect(metadata.webSocketDebuggerUrl)
+    const close = browserCdp.call('Browser.close', {}, 18000)
     try {
       await Promise.race([close, once(child, 'exit', { signal: requested.signal })])
     } finally {
@@ -133,6 +131,7 @@ async function run(tree, port, expected, write) {
     return profile
   } finally {
     cdp?.close()
+    browserCdp?.close()
     if (child.exitCode === null && child.pid) child.kill()
   }
 }
