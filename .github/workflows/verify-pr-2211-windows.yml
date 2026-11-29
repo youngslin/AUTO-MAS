@@ -1,0 +1,82 @@
+name: Temporary Windows worktree isolation check
+on:
+  push:
+    branches: [test/pr-2211-windows-isolation]
+    paths: [.github/workflows/verify-pr-2211-windows.yml, .github/scripts/verify-pr-2211-windows.mjs]
+permissions:
+  contents: read
+jobs:
+  worktree-isolation:
+    if: github.repository == 'youngslin/AUTO-MAS'
+    runs-on: windows-latest
+    timeout-minutes: 22
+    env:
+      AUTO_MAS_TELEMETRY: disabled
+      SENTRY_DSN: ''
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage exact PR source and smoke script
+        shell: pwsh
+        run: |
+          $target = 'edd8e3f6ceaf51b0e32ff575f78b10c0d1750a94'
+          $testDir = Join-Path $env:RUNNER_TEMP 'pr2211-validation'
+          New-Item -ItemType Directory -Path $testDir | Out-Null
+          Copy-Item -LiteralPath '.github/scripts/verify-pr-2211-windows.mjs' -Destination $testDir
+          git fetch --depth=1 --no-tags https://github.com/AUTO-MAS-Project/AUTO-MAS.git refs/pull/2211/head
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD) -ne $target) { throw 'Unexpected PR head' }
+          git switch --detach $target
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $target) { throw 'Checkout failed' }
+          Write-Host "Building exact PR head $target"
+          git worktree add --detach (Join-Path $testDir 'tree A') HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Worktree A failed' }
+          git worktree add --detach (Join-Path $testDir 'tree B') HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Worktree B failed' }
+      - name: Build unsigned Windows package without publishing
+        uses: ./.github/actions/build-windows-unpacked
+      - name: Exercise Electron profile and cookie persistence A-B-A
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:RUNNER_TEMP 'pr2211-validation'
+          $pkg = (Resolve-Path 'frontend/dist/win-unpacked').Path
+          $capabilities = Get-Content -LiteralPath (Join-Path $pkg 'resources/worktree-profile-isolation.json') -Raw | ConvertFrom-Json
+          if ($capabilities.worktreeProfileIsolation -ne 1) { throw 'Packaged capability missing' }
+          node (Join-Path $testDir 'verify-pr-2211-windows.mjs') $pkg $testDir
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged profile smoke check failed' }
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: '0.12.3'
+      - name: Compare native Check paths for both worktrees
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:RUNNER_TEMP 'pr2211-validation'
+          $pkg = Join-Path $testDir 'test-package'
+          Move-Item -LiteralPath 'frontend/dist/win-unpacked' -Destination $pkg
+          $runtime = Join-Path $pkg 'resources/auto-mas-runtime.exe'
+          $version = (Get-Content -LiteralPath 'res/runtime-version.txt' -Raw).Trim()
+          if ($version -ne 'v0.1.31') { throw 'Unexpected runtime version' }
+          Invoke-WebRequest -Uri "https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/releases/download/$version/auto-mas-runtime-$version.exe" -OutFile $runtime
+          $sha = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash
+          if ($sha -ne '2dccda9c6852e6b8443c3faead6de881a133d729d0478ee81ef1b59674fc6dfe') { throw 'Runtime digest mismatch' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $runtime
+          if ($signature.Status -ne 'Valid') { throw "Runtime signature: $($signature.Status)" }
+          # Seed the disposable package using the exact source lockfile, not a personal installation.
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $pkg 'runtime/environment/venv'
+          uv sync --locked --no-default-groups --no-install-project --python (Get-Content -LiteralPath '.python-version' -Raw).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to prepare matching package Python environment' }
+          Remove-Item Env:UV_PROJECT_ENVIRONMENT
+          New-Item -ItemType File -Path (Join-Path $pkg '.automas-dev-install') | Out-Null
+          $observed = @()
+          foreach ($tree in 'tree A', 'tree B') {
+            $dir = Join-Path $testDir $tree
+            $script = Join-Path $dir 'scripts/dev-backend.ps1'
+            $found = & pwsh -NoProfile -File $script Check -AppRoot $pkg -PythonPathOnly
+            if ($LASTEXITCODE -ne 0) { throw "Native Check failed for $tree" }
+            $observed += (Resolve-Path -LiteralPath $found).Path
+            if (Test-Path -LiteralPath (Join-Path $dir '.venv')) { throw "$tree created a local venv" }
+          }
+          $expected = Join-Path $pkg 'runtime/environment/venv/Scripts/python.exe'
+          if ($observed.Count -ne 2 -or $observed[0] -ne $observed[1] -or $observed[0] -ne (Resolve-Path -LiteralPath $expected).Path) { throw 'Worktrees did not reuse package Python' }
+          Write-Host 'PASS: both worktrees resolve the same package Python; neither creates a venv'
