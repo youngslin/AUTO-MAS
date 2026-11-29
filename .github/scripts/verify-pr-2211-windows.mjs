@@ -48,12 +48,12 @@ async function connect(url) {
   let id = 0
   return {
     close: () => ws.close(),
-    async call(method, params = {}) {
+    async call(method, params = {}, timeoutMs = 8000) {
       const current = ++id
       const timeout = setTimeout(() => {
         pending.get(current)?.reject(new Error(`CDP timeout: ${method}`))
         pending.delete(current)
-      }, 8000)
+      }, timeoutMs)
       try {
         return await new Promise((resolve, reject) => {
           pending.set(current, { resolve, reject })
@@ -96,6 +96,7 @@ async function run(tree, port, expected, write) {
       } catch { return null }
     }, 45000, 'No packaged renderer debugging target')
     cdp = await connect(target.webSocketDebuggerUrl)
+    console.log(`${tree}: packaged page attached`)
     const cookies = async () => (await cdp.call('Network.getCookies', { urls: [endpoint] })).cookies
     const values = (await cookies()).filter(c => c.name === marker).map(c => c.value)
     assert.deepEqual(values, expected ? [expected] : [])
@@ -112,14 +113,23 @@ async function run(tree, port, expected, write) {
     assert.equal(profiles.length, 1)
     const profile = realpathSync(join(home, profiles[0]))
     assert.equal(profile.toLowerCase(), join(realpathSync(home), profiles[0]).toLowerCase())
-    const quit = await cdp.call('Runtime.evaluate', {
-      expression: 'setTimeout(() => window.electronAPI.appQuit(), 150); true',
+    console.log(`${tree}: isolated cookie state verified; requesting normal quit`)
+    const requested = new AbortController()
+    const close = cdp.call('Runtime.evaluate', {
+      expression: 'typeof window.electronAPI?.appQuit === "function" && (setTimeout(() => window.electronAPI.appQuit(), 1000), true)',
       returnByValue: true,
+    }, 25000).then(reply => {
+      assert.equal(reply.result.value, true, 'renderer preload quit IPC missing')
     })
-    assert.equal(quit.result.value, true)
+    try {
+      await Promise.race([close, once(child, 'exit', { signal: requested.signal })])
+    } finally {
+      requested.abort()
+    }
     await waitFor(() => child.exitCode !== null, 35000, 'Application did not quit cleanly')
     assert.equal(child.exitCode, 0)
     assert.equal(existsSync(join(profile, 'Network', 'Cookies')), true)
+    console.log(`${tree}: process exited cleanly with cookie database in its own profile`)
     return profile
   } finally {
     cdp?.close()

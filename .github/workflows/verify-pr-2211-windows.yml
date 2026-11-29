@@ -35,6 +35,7 @@ jobs:
           git worktree add --detach (Join-Path $testDir 'tree B') HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Worktree B failed' }
       - name: Build unsigned Windows package without publishing
+        id: build_package
         uses: ./.github/actions/build-windows-unpacked
       - name: Exercise Electron profile and cookie persistence A-B-A
         shell: pwsh
@@ -46,9 +47,12 @@ jobs:
           node (Join-Path $testDir 'verify-pr-2211-windows.mjs') $pkg $testDir
           if ($LASTEXITCODE -ne 0) { throw 'Packaged profile smoke check failed' }
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        if: ${{ !cancelled() && steps.build_package.outcome == 'success' }}
+        id: setup_uv
         with:
           version: '0.12.3'
       - name: Compare native Check paths for both worktrees
+        if: ${{ !cancelled() && steps.setup_uv.outcome == 'success' }}
         shell: pwsh
         run: |
           $testDir = Join-Path $env:RUNNER_TEMP 'pr2211-validation'
