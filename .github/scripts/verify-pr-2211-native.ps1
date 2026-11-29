@@ -37,7 +37,7 @@ function PkgProcesses([string]$Name, [string]$ExpectedPath) {
 }
 function Start-Launcher([string]$Repo, [string]$Label) {
     $path = Join-Path $Repo 'scripts/dev-backend.ps1'
-    Start-Process -FilePath (Get-Command pwsh -CommandType Application).Source -ArgumentList @('-NoProfile','-File',('"{0}"' -f $path),'Start') -WorkingDirectory $Repo -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $TestDir "$Label.stdout") -RedirectStandardError (Join-Path $TestDir "$Label.stderr")
+    Start-Process -FilePath (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source -ArgumentList @('-NoProfile','-File',('"{0}"' -f $path),'Start') -WorkingDirectory $Repo -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $TestDir "$Label.stdout") -RedirectStandardError (Join-Path $TestDir "$Label.stderr")
 }
 
 foreach ($name in 'tree A', 'tree B') {
@@ -45,6 +45,7 @@ foreach ($name in 'tree A', 'tree B') {
     git -C $repo config --local automas.backendAppRoot $pkg
     if ($LASTEXITCODE -ne 0) { throw 'Could not register disposable package' }
     $config = Join-Path $repo 'config/frontend_config.json'
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $config) -Force
     @{ confirmBeforeClose = $false; lastCloseAction = 'quit'; initializedVersion = '5.10.0-beta.1'; Function = @{ IfEnableTelemetry = $false } } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding utf8
 }
 foreach ($phase in @(@{ Tree='tree A'; Label='A1' }, @{ Tree='tree B'; Label='B' }, @{ Tree='tree A'; Label='A2' })) {

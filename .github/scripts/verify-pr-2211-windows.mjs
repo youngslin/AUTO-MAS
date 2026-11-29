@@ -80,10 +80,15 @@ async function run(tree, port, expected, write) {
   }
   const child = spawn(exe, [
     '--connect-existing-backend',
+    '--disable-gpu',
     '--remote-debugging-address=127.0.0.1',
     `--remote-debugging-port=${port}`,
-  ], { cwd: repo, env, windowsHide: true, stdio: 'ignore' })
+  ], { cwd: repo, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
   let spawnError
+  let diagnostic = ''
+  child.stderr.on('data', chunk => {
+    diagnostic = (diagnostic + chunk.toString()).slice(-3000)
+  })
   child.on('error', error => { spawnError = error })
   let cdp, browserCdp
   try {
@@ -129,6 +134,9 @@ async function run(tree, port, expected, write) {
     assert.equal(existsSync(join(profile, 'Network', 'Cookies')), true)
     console.log(`${tree}: process exited cleanly with cookie database in its own profile`)
     return profile
+  } catch (error) {
+    console.error(diagnostic.split(/\r?\n/).filter(line => /GPU process|FATAL|ERROR:|DevTools listening/.test(line)).slice(-12).join('\n'))
+    throw error
   } finally {
     cdp?.close()
     browserCdp?.close()
