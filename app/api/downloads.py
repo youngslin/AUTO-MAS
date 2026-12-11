@@ -50,7 +50,12 @@ router = APIRouter(prefix="/api/download", tags=["下载管理"])
 async def request_download(body: DownloadAcquireIn) -> DownloadAcquireOut:
     """申请指定身份的下载并登记使用者，返回受理结果和当前状态；取消未确认或中心不可用时返回对应错误。"""
     try:
-        accepted = Downloads.request(body.request, owner=body.owner)
+        try:
+            accepted = Downloads.request(body.request, owner=body.owner)
+        except FluxdownCancelUnconfirmed:
+            if not await Downloads.recheck_unconfirmed(body.request.cache_key):
+                raise
+            accepted = Downloads.request(body.request, owner=body.owner)
         return DownloadAcquireOut(accepted=accepted, data=Downloads.query(body.request))
     except FluxdownCancelUnconfirmed:
         return DownloadAcquireOut(

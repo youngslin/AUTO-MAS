@@ -146,8 +146,6 @@ class ScriptExpander(TaskBase):
                 ),
             )
         await self._run_extra_script(info.execution.script_before, "队列运行前脚本")
-        if not self.maintenance:
-            await self._prefetch.start()
         for index, script in enumerate(info.script_list):
             if self.cancelled:
                 raise asyncio.CancelledError
@@ -155,10 +153,41 @@ class ScriptExpander(TaskBase):
             if not info.scheduled_this_run(script):
                 await script.set_state(status="跳过")
                 continue
-            with Notify.task_notification_batch(
-                task_id=info.task_id, coordinator=self.report_coordinator
-            ):
-                await self._run_script(script)
+            next_script = (
+                self._next_scheduled_script(index)
+                if not self.maintenance and info.mode == TaskMode.AUTO_PROXY
+                else None
+            )
+            if next_script is not None:
+                from app.core.script_update_queue import (
+                    script_task_completed,
+                    script_task_retrying,
+                )
+
+                self._prefetch.watch(script, next_script)
+                completed_token = script_task_completed.set(
+                    self._prefetch.mark_task_completed
+                )
+                retrying_token = script_task_retrying.set(
+                    self._prefetch.on_script_retrying
+                )
+            else:
+                completed_token = None
+                retrying_token = None
+            try:
+                with Notify.task_notification_batch(
+                    task_id=info.task_id, coordinator=self.report_coordinator
+                ):
+                    await self._run_script(script)
+            finally:
+                if retrying_token is not None:
+                    script_task_retrying.reset(retrying_token)
+                if completed_token is not None:
+                    script_task_completed.reset(completed_token)
+                if next_script is not None:
+                    await self._prefetch.finish_watch(
+                        cancelled=self.cancelled or script.status in ("异常", "已取消")
+                    )
         # 附加脚本属于可中止的业务流程，直接 await，停止时不启动后续动作。
         await self._run_extra_script(info.execution.script_after, "队列运行后脚本")
         if self.cancelled:
@@ -169,6 +198,14 @@ class ScriptExpander(TaskBase):
             or any(s.status == "异常" for s in info.scripts.values())
             else "success"
         )
+
+    def _next_scheduled_script(self, index: int) -> TaskScriptItem | None:
+        """查找当前托管之后的下一个本次待执行托管，供首任务完成后按序预下载。"""
+        info = self.task_info
+        for candidate in info.script_list[index + 1 :]:
+            if info.scheduled_this_run(candidate):
+                return candidate
+        return None
 
     async def _run_extra_script(self, path: Path | None, label: str) -> None:
         """按受理快照复用基础脚本执行器；调度台提示与输出由执行器统一上报，取消向上传播。"""

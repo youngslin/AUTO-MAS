@@ -1619,8 +1619,11 @@ def fluxdown_server_task_safe_to_overwrite(
         data = _parse_cli_json(out)
         if not isinstance(data, dict):
             return None
+        raw_status = data.get("status")
+        if raw_status is None:
+            return None
         try:
-            return int(data.get("status"))
+            return int(raw_status)
         except (TypeError, ValueError):
             return None
 
@@ -1635,6 +1638,106 @@ def fluxdown_server_task_safe_to_overwrite(
         if pause_code != 0:
             return False
         if _status_code(task_id) != _TASK_STATUS_DONE:
+            return False
+    return True
+
+
+def fluxdown_server_recheck_stopped(
+    cli_exe: Path,
+    url: str,
+    destination: Path,
+    *,
+    search_dirs: tuple[Path, ...] = (),
+    timeout: int = 15,
+) -> bool:
+    """按持久映射复检曾未确认停写的 server 任务；无映射时保守返回 False。
+
+    仅接受已追踪的 FluxDown server 任务，避免把 ``--local`` 子进程、锁冲突
+    或未写映射的自定义传输误判为已停写。对支持暂停屏障的 0.5.9+ 引擎，若
+    复检时任务仍在活动态，可通过一次新的 ``active -> paused`` 转换确认停写。
+    """
+    target = os.path.normcase(str(Path(destination).resolve()))
+    entries: list[tuple[str, str, str]] = []
+    for mapped_key, entry in _load_task_map(cli_exe).items():
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("save_path")
+        if not isinstance(path, str) or not path:
+            continue
+        try:
+            if os.path.normcase(str(Path(path).resolve())) != target:
+                continue
+        except (OSError, ValueError):
+            return False
+        entry_url = entry.get("url")
+        if not isinstance(entry_url, str) or not entry_url:
+            return False
+        task_id = entry.get("task_id")
+        if entry.get("pending_add"):
+            task_id = _recover_pending_add(cli_exe, entry_url, Path(path))
+            if task_id is None:
+                return False
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        entries.append((mapped_key, task_id, entry_url))
+    if not entries:
+        return False
+    cli = fluxdown_find_cli(str(cli_exe), search_dirs=search_dirs)
+    if cli is None:
+        return False
+    handle = fluxdown_server_ensure(cli)
+    if handle is None:
+        return False
+    env = _cli_env(handle.gateway_port, handle.token)
+
+    def _status_code(tid: str, status_timeout: int) -> int | None:
+        code, out = _run_cli(
+            cli, env, ["status", tid, "--json"], timeout=status_timeout
+        )
+        if code != 0:
+            return None
+        data = _parse_cli_json(out)
+        if not isinstance(data, dict):
+            return None
+        raw_status = data.get("status")
+        if raw_status is None:
+            return None
+        try:
+            return int(raw_status)
+        except (TypeError, ValueError):
+            return None
+
+    barrier_checked: bool | None = None
+    for _, task_id, entry_url in entries:
+        watch_pause = False
+        if entry_url.startswith(("http://", "https://")):
+            before = _status_code(task_id, 2)
+            watch_pause = before in _ACTIVE_STATUSES
+        pause_code, _ = _run_cli(cli, env, ["pause", task_id], timeout=10)
+        if pause_code == 3:
+            continue
+        if pause_code != 0:
+            return False
+        if watch_pause:
+            if barrier_checked is None:
+                barrier_checked = _supports_http_pause_barrier(cli, env)
+            confirm_transition = barrier_checked
+        else:
+            confirm_transition = False
+        deadline = time.monotonic() + 4
+        confirmed = False
+        while True:
+            status = _status_code(task_id, 1 if confirm_transition else timeout)
+            if status == _TASK_STATUS_DONE:
+                confirmed = True
+                break
+            if confirm_transition and status == _TASK_STATUS_PAUSED:
+                confirmed = True
+                break
+            if not confirm_transition or time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+        if not confirmed:
             return False
     return True
 
@@ -1741,6 +1844,10 @@ def _supports_http_pause_barrier(cli_exe: Path, env: dict[str, str]) -> bool:
 
 class FluxdownCancelConfirmed(asyncio.CancelledError):
     """The server download verified that its task has stopped writing."""
+
+
+class FluxdownServerInterrupted(RuntimeError):
+    """The server download was interrupted and its task has been confirmed stopped."""
 
 
 class FluxdownCancelUnconfirmed(RuntimeError):
@@ -1851,6 +1958,7 @@ async def _fluxdown_server_download(
     add_unconfirmed = bool(mapping.get("pending_add"))
     created_here = False
     resumed_from_pause = False
+    saw_active = False
 
     def _status(tid: str, timeout: int = 15) -> dict | None:
         code, out = _run_cli(cli_exe, env, ["status", tid, "--json"], timeout=timeout)
@@ -1875,12 +1983,17 @@ async def _fluxdown_server_download(
     # 都要先拿到结果再决定暂停谁
     inflight_cli: asyncio.Task | None = None
 
-    async def _confirm_paused(*, propagate_cancel: bool = True) -> bool:
+    async def _confirm_paused(
+        *,
+        propagate_cancel: bool = True,
+        allow_pause_transition: bool = False,
+        from_failed: bool = False,
+    ) -> bool:
         """确认 daemon 任务已停止/已释放输出文件。
 
         _run_cli 超时不抛异常而返回 124，仅凭调用"发了 pause"不等于成功；
-        覆写检查仍只接受 completed 或明确不存在。取消本轮新建的 HTTP 下载时，
-        可用暂停前后的新活动→暂停转换确认停写；确认过暂停后又恢复的任务也可用该转换。
+        覆写检查仍只接受 completed 或明确不存在。取消、停滞超时或本轮观察到的
+        HTTP 失败在发 pause 后，支持暂停屏障的 0.5.9+ 引擎可通过状态收敛确认停写。
 
         propagate_cancel=False 用于取消清理阶段：此时已在取消流程里，二次
         取消不能打断"暂停 + 复查"，否则任务会在无人等待时继续下载。
@@ -1902,14 +2015,28 @@ async def _fluxdown_server_download(
                     propagate_cancel=propagate_cancel,
                 )
             watch_pause = False
-            if (
-                not propagate_cancel
-                and (created_here or resumed_from_pause)
+            watch_failed = False
+            http_url = url.startswith(("http://", "https://"))
+            fresh_failed_eligible = (
+                (created_here or saw_active) and bool(task_id) and http_url
+            )
+            if from_failed:
+                watch_failed = fresh_failed_eligible
+            elif (
+                (not propagate_cancel or allow_pause_transition)
+                and (created_here or resumed_from_pause or saw_active)
                 and task_id
-                and url.startswith(("http://", "https://"))
+                and http_url
             ):
-                before = await _to_thread_strong(_status_code, task_id, 2)
+                before = await _to_thread_strong(
+                    _status_code, task_id, 2, propagate_cancel=propagate_cancel
+                )
                 watch_pause = before in _ACTIVE_STATUSES
+                watch_failed = (
+                    not propagate_cancel
+                    and before == _TASK_STATUS_FAILED
+                    and fresh_failed_eligible
+                )
             code, _ = await _to_thread_strong(
                 _run_cli,
                 cli_exe,
@@ -1930,17 +2057,31 @@ async def _fluxdown_server_download(
         def wait_for_stop(tid: str) -> bool:
             # 支持的引擎在下载线程 flush 结束后才向网关发布暂停事件。
             # 必须在发 pause 前看到活跃帧，避免把上一次 resume 后尚未更新的
-            # paused 快照误认为本次写入者已经退出。
+            # paused 快照误认为本次写入者已经退出；本轮新观察到的 failed 在
+            # pause 取消 auto-retry 后允许在非活跃态（paused/failed/done）收敛。
             confirm_transition = (
-                code == 0 and watch_pause and _supports_http_pause_barrier(cli_exe, env)
+                code == 0
+                and (watch_pause or watch_failed)
+                and _supports_http_pause_barrier(cli_exe, env)
+            )
+            wait_deadline = (
+                deadline
+                if deadline is not None
+                else (time.monotonic() + 4 if confirm_transition else None)
             )
             while True:
-                status = _status_code(tid, 1 if deadline is not None else 15)
+                status = _status_code(tid, 1 if wait_deadline is not None else 15)
                 if status == _TASK_STATUS_DONE:
                     return True
                 if confirm_transition and status == _TASK_STATUS_PAUSED:
                     return True
-                if deadline is None or time.monotonic() >= deadline:
+                if (
+                    confirm_transition
+                    and watch_failed
+                    and status == _TASK_STATUS_FAILED
+                ):
+                    return True
+                if wait_deadline is None or time.monotonic() >= wait_deadline:
                     return False
                 time.sleep(0.15)
 
@@ -2255,6 +2396,8 @@ async def _fluxdown_server_download(
                 raise RuntimeError("FluxDown server status 查询失败（任务未确认停止）")
 
             status = int(st.get("status") or 0)
+            if status in _ACTIVE_STATUSES:
+                saw_active = True
             downloaded = int(st.get("downloadedBytes") or 0)
             total = int(st.get("totalBytes") or 0)
 
@@ -2280,7 +2423,9 @@ async def _fluxdown_server_download(
                     # A pause request is not a stopped-writer acknowledgement.
                     # If pause and status cannot be confirmed, the queue must
                     # stop instead of treating this as a retryable network error.
-                    confirmed_stopped = await _confirm_paused()
+                    confirmed_stopped = await _confirm_paused(
+                        allow_pause_transition=True
+                    )
                     if not confirmed_stopped:
                         record.status = "failed"
                         record.error = (
@@ -2297,7 +2442,7 @@ async def _fluxdown_server_download(
                     logger.warning(
                         f"[server] 下载停滞 {timeout:.0f}s 无进度 (task {task_id}), 判定中断, task 已保留可续传"
                     )
-                    raise RuntimeError(
+                    raise FluxdownServerInterrupted(
                         f"FluxDown server 下载停滞: {timeout:.0f}s 无进度"
                     )
 
@@ -2311,17 +2456,16 @@ async def _fluxdown_server_download(
             if status == _TASK_STATUS_DONE:
                 break
             if status == _TASK_STATUS_FAILED:
-                # 尽力暂停（任务已 failed,多为兜底）：防止重试语义下残留活动任务
-                try:
-                    await asyncio.to_thread(
-                        _run_cli, cli_exe, env, ["pause", task_id], 10
-                    )
-                except Exception:
-                    pass
+                # 确认暂停以取消 daemon 侧 auto-retry，并核实未重新进入活跃写盘。
+                confirmed_stopped = await _confirm_paused(from_failed=True)
                 record.status = "failed"
                 record.error = (st.get("errorMessage") or "任务失败")[:300]
                 record.duration_ms = int((time.monotonic() - t0) * 1000)
                 logger.warning(f"[server] 任务失败 (task {task_id}): {record.error}")
+                if confirmed_stopped:
+                    raise FluxdownServerInterrupted(
+                        f"FluxDown 任务失败: {record.error}"
+                    )
                 raise RuntimeError(f"FluxDown 任务失败: {record.error}")
 
             await asyncio.sleep(0.8)

@@ -465,3 +465,90 @@ async def test_network_retry_permanent_failure_and_unconfirmed_writer(manager):
     with pytest.raises(FluxdownCancelUnconfirmed):
         manager.request(changed.model_copy(update={"downloader": "builtin"}), owner="B")
     assert not await manager.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_server_writer_recovers_on_recheck_and_unblocks_shutdown(
+    manager, monkeypatch, tmp_path
+):
+    """验证仅对已记录持久映射的 FluxDown server 任务按需复检，确认停写后恢复申请与退出清理，无未确认项时零开销。"""
+    import json
+
+    from fastapi import FastAPI
+
+    from app.api import downloads as downloads_api
+
+    cli = tmp_path / "fluxdown.exe"
+    fluxdown = host._utils_fluxdown_cli
+    monkeypatch.setattr(fluxdown, "_server_data_dir", lambda _: tmp_path / "fluxdown")
+    monkeypatch.setattr(fluxdown, "fluxdown_find_cli", lambda *args, **kwargs: cli)
+    monkeypatch.setattr(
+        fluxdown,
+        "fluxdown_server_ensure",
+        lambda _: SimpleNamespace(gateway_port=1, token="test"),
+    )
+
+    cli_calls: list[list[str]] = []
+    server_status = 2  # 旧 paused 快照，无活动态转换，复检应保守失败。
+    pause_exit = 0
+
+    def fake_run_cli(_cli, _env, args, timeout=15):
+        cli_calls.append(list(args))
+        if args[0] == "pause":
+            return pause_exit, ""
+        if args[0] == "status":
+            return 0, json.dumps({"status": server_status})
+        if args[0] == "rm":
+            return 0, ""
+        return 0, ""
+
+    monkeypatch.setattr(fluxdown, "_run_cli", fake_run_cli)
+
+    # 无未确认项时 recheck_unconfirmed 零开销直接返回 True，不触发任何 CLI。
+    assert await manager.recheck_unconfirmed()
+    assert cli_calls == []
+
+    unconfirmed_paths: list[Path] = []
+    fail_once = True
+
+    async def transfer(request, path, progress):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            unconfirmed_paths.append(path)
+            key = fluxdown._map_key(request.url, path)
+            fluxdown._map_put(cli, key, "stuck-task", request.url, path)
+            raise FluxdownCancelUnconfirmed("pause timed out")
+        path.write_text("recovered")
+
+    manager._transfer = transfer
+    req = DownloadRequest(url="https://example.test/hsr.zip", rid="v2.28.0")
+    assert manager.request(req, owner="A")
+    first = await manager.wait(req)
+    assert first.writer_unconfirmed
+
+    # 服务端仅见旧 paused 快照：复检仍保守拦截，保持 writer_unconfirmed。
+    assert not await manager.release(req.cache_key, owner="A")
+    assert cli_calls
+
+    # 之后服务端报告任务已 NotFound（pause exit=3）或已完成（DONE=3）：按需复检安全恢复。
+    pause_exit = 3
+    monkeypatch.setattr(downloads_api, "Downloads", manager)
+    app = FastAPI()
+    app.include_router(downloads_api.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/download/request",
+            json={"owner": "B", "request": req.model_dump(mode="json")},
+        )
+        assert response.json()["code"] == 200
+        assert response.json()["accepted"] is True
+
+    recovered = await manager.wait(req)
+    assert recovered.state == "succeeded"
+    assert Path(recovered.path).read_text() == "recovered"
+    assert Path(recovered.path).parent != unconfirmed_paths[0].parent
+    assert await manager.release(req.cache_key, owner="B")
+    assert await manager.shutdown_all()

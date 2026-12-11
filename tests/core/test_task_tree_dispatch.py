@@ -204,13 +204,17 @@ async def test_stop_all_blocks_new_requests_and_waits_for_inflight_creation(
 async def test_prefetch_dispatch_waits_for_real_download_cleanup(
     scheduler, monkeypatch, tmp_path, cancel
 ):
-    """通过真实调度验证预下载复查发生在配置锁内，任务结束或取消时等待下载停写并释放引用。"""
+    """通过真实调度验证前项首任务完成后再无锁预取下项，复查发生在配置锁内，取消时等待真实停写并释放引用。"""
     from app.core.downloads import DownloadManager, download_method, download_observer
     from app.core.notify.lifecycle import NotificationTaskBase
+    from app.core.script_update_queue import report_script_task_completed
     from app.models.schema import DownloadRequest
     from app.task import prefetch
 
     manager, scripts, _, sid = scheduler
+    second_sid = scripts.add(GeneralConfig, payload={"Info": {"Name": "next-script"}})
+    await scripts.commit()
+
     started, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     background = BackgroundTaskRegistry()
     downloads = DownloadManager()
@@ -242,31 +246,48 @@ async def test_prefetch_dispatch_waits_for_real_download_cleanup(
         transfer=transfer,
     )
     monkeypatch.setattr(prefetch, "Downloads", downloads)
+    monkeypatch.setattr(prefetch, "PREFETCH_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(prefetch, "PREFETCH_POLL_SECONDS", 0.01)
     calls = []
     lock_checked = asyncio.Event()
 
     class PrefetchBuiltin(Builtin, NotificationTaskBase):
         @staticmethod
         async def check_prefetch(config):
-            """记录预下载检查时是否已取得配置锁，并返回固定需求供前后两次检查对照。"""
+            """仅第二项声明预下载，记录检查时是否已取得配置锁。"""
+            if config.uid != second_sid:
+                return []
             calls.append(config.is_locked)
             if config.is_locked:
                 lock_checked.set()
             return [DownloadRequest(url="https://example.test/file")]
 
         async def main_task(self):
-            """取得旧专项配置锁，确认预下载路径已传入后执行既有测试任务，最后释放锁。"""
-            ticket = await NotificationTaskBase.lock_script_config(self, scripts[sid])
+            """第一项上报首任务完成并等待下项预下载启动；第二项在锁内确认拿到预下载路径。"""
+            target = scripts[self.script_info.script_id]
+            ticket = await NotificationTaskBase.lock_script_config(self, target)
             try:
-                assert self.script_info.info.params["prefetch_paths"]
+                if target.uid == sid:
+                    await self.script_info.set_state(status="运行")
+                    assert calls == []
+                    report_script_task_completed()
+                    await asyncio.wait_for(started.wait(), 3)
+                else:
+                    assert self.script_info.info.params["prefetch_paths"]
                 await super().main_task()
             finally:
-                await scripts[sid].unlock(ticket)
+                await target.unlock(ticket)
 
     manager.manager_factories = {GeneralConfig: lambda script: PrefetchBuiltin(script)}
     try:
         uid = await manager.start(
-            TaskMode.AUTO_PROXY, {0: {"uid": "-", "children": {0: {"uid": str(sid)}}}}
+            TaskMode.AUTO_PROXY,
+            {
+                0: {
+                    "uid": "-",
+                    "children": {0: {"uid": str(sid)}, 1: {"uid": str(second_sid)}},
+                }
+            },
         )
         run = manager.task_handler[uid]
         await asyncio.wait_for(started.wait(), 3)
@@ -281,7 +302,7 @@ async def test_prefetch_dispatch_waits_for_real_download_cleanup(
                     await asyncio.sleep(0.01)
 
             snapshot = await asyncio.wait_for(visible_prefetch(), 3)
-            assert snapshot.target == run.task_info.script_list[0].info.name
+            assert snapshot.target == run.task_info.script_list[1].info.name
             assert snapshot.method == "FluxDown"
             stop = asyncio.create_task(run.stop())
             await asyncio.wait_for(cleanup.wait(), 3)
@@ -294,9 +315,291 @@ async def test_prefetch_dispatch_waits_for_real_download_cleanup(
             assert run.error is None and run.task_info.status == "success"
         assert calls == [False, True]
         assert not scripts[sid].is_locked
+        assert not scripts[second_sid].is_locked
         assert downloads.list(owner=f"task:{run.task_info.uid}") == []
     finally:
         release.set()
+        await downloads.shutdown_all()
+        await background.shutdown(timeout=3)
+
+
+@pytest.mark.asyncio
+async def test_delayed_prefetch_respects_grace_window_and_retry_reset(
+    scheduler, monkeypatch, tmp_path
+):
+    """验证首任务完成前不预取、保护窗口内不提前预取、重试撤销计时并可再次触发。"""
+    from app.core.downloads import DownloadManager
+    from app.core.notify.lifecycle import NotificationTaskBase
+    from app.core.script_update_queue import (
+        report_script_task_completed,
+        report_script_task_retrying,
+    )
+    from app.models.schema import DownloadRequest
+    from app.task import prefetch
+
+    manager, scripts, _, sid = scheduler
+    second_sid = scripts.add(GeneralConfig, payload={"Info": {"Name": "second-script"}})
+    await scripts.commit()
+
+    background = BackgroundTaskRegistry()
+    downloads = DownloadManager()
+    downloaded = asyncio.Event()
+
+    async def transfer(request, path, progress):
+        path.write_text("pkg")
+        downloaded.set()
+
+    downloads.initialize(
+        directory=tmp_path / "cache",
+        max_running=1,
+        attempts=1,
+        retry_delay=0,
+        background=background,
+        transfer=transfer,
+    )
+    monkeypatch.setattr(prefetch, "Downloads", downloads)
+    monkeypatch.setattr(prefetch, "PREFETCH_GRACE_SECONDS", 0.15)
+    monkeypatch.setattr(prefetch, "PREFETCH_POLL_SECONDS", 0.01)
+    second_checks = []
+
+    class TimedBuiltin(Builtin, NotificationTaskBase):
+        @staticmethod
+        async def check_prefetch(config):
+            if config.uid != second_sid:
+                return []
+            second_checks.append(config.is_locked)
+            return [DownloadRequest(url="https://example.test/second.zip", rid="v1")]
+
+        async def main_task(self):
+            target = scripts[self.script_info.script_id]
+            ticket = await NotificationTaskBase.lock_script_config(self, target)
+            try:
+                if target.uid == sid:
+                    await self.script_info.set_state(status="运行")
+                    await asyncio.sleep(0.05)
+                    assert second_checks == []
+                    report_script_task_completed()
+                    await asyncio.sleep(0.05)
+                    # 仍在保护窗口内，不得提前触发下一项预下载。
+                    assert second_checks == []
+                    # 真实失败重登撤销首次成功计时。
+                    await report_script_task_retrying()
+                    await asyncio.sleep(0.18)
+                    assert second_checks == []
+                    # 重登后再次完成首任务并稳定度过保护窗口，才启动下一项预下载。
+                    report_script_task_completed()
+                    await asyncio.wait_for(downloaded.wait(), 3)
+                    assert second_checks == [False]
+                else:
+                    assert self.script_info.info.params["prefetch_paths"]
+                await super().main_task()
+            finally:
+                await target.unlock(ticket)
+
+    manager.manager_factories = {GeneralConfig: lambda script: TimedBuiltin(script)}
+    try:
+        uid = await manager.start(
+            TaskMode.AUTO_PROXY,
+            {
+                0: {
+                    "uid": "-",
+                    "children": {0: {"uid": str(sid)}, 1: {"uid": str(second_sid)}},
+                }
+            },
+        )
+        run = manager.task_handler[uid]
+        await asyncio.wait_for(run.accomplish.wait(), 5)
+        assert run.error is None and run.task_info.status == "success"
+        assert second_checks == [False, True]
+    finally:
+        await downloads.shutdown_all()
+        await background.shutdown(timeout=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal_kind", ["logflow", "user_done"])
+async def test_delayed_prefetch_triggers_on_tree_completion_signals(
+    scheduler, monkeypatch, tmp_path, signal_kind
+):
+    """验证 LogFlow 首个成功节点与首个账号完成均可触发下一托管预下载。"""
+    from app.core.downloads import DownloadManager
+    from app.core.notify.lifecycle import NotificationTaskBase
+    from app.models.schema import DownloadRequest
+    from app.task import prefetch
+    from app.utils.common.log_flow.observation import Node
+
+    manager, scripts, _, sid = scheduler
+    second_sid = scripts.add(GeneralConfig, payload={"Info": {"Name": "second-script"}})
+    await scripts.commit()
+
+    background = BackgroundTaskRegistry()
+    downloads = DownloadManager()
+    prefetched = asyncio.Event()
+
+    async def transfer(request, path, progress):
+        path.write_text("pkg")
+        prefetched.set()
+
+    downloads.initialize(
+        directory=tmp_path / "cache",
+        max_running=1,
+        attempts=1,
+        retry_delay=0,
+        background=background,
+        transfer=transfer,
+    )
+    monkeypatch.setattr(prefetch, "Downloads", downloads)
+    monkeypatch.setattr(prefetch, "PREFETCH_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(prefetch, "PREFETCH_POLL_SECONDS", 0.01)
+    second_checks = []
+
+    class TreeSignalBuiltin(Builtin, NotificationTaskBase):
+        @staticmethod
+        async def check_prefetch(config):
+            if config.uid != second_sid:
+                return []
+            second_checks.append(config.is_locked)
+            return [DownloadRequest(url="https://example.test/tree.zip", rid="v1")]
+
+        async def main_task(self):
+            target = scripts[self.script_info.script_id]
+            ticket = await NotificationTaskBase.lock_script_config(self, target)
+            try:
+                if target.uid == sid:
+                    await self.script_info.set_state(status="运行")
+                    await asyncio.sleep(0.03)
+                    assert second_checks == []
+                    user = self.script_info.user_list[0]
+                    if signal_kind == "logflow":
+                        await user.apply_log_analysis_changes(
+                            (
+                                Node(
+                                    sequence=1,
+                                    node_type="task",
+                                    text="首任务完成",
+                                    source="push",
+                                    status="success",
+                                ),
+                            )
+                        )
+                    else:
+                        await user.set_state(status="完成")
+                    await asyncio.wait_for(prefetched.wait(), 3)
+                    assert second_checks == [False]
+                await super().main_task()
+            finally:
+                await target.unlock(ticket)
+
+    manager.manager_factories = {
+        GeneralConfig: lambda script: TreeSignalBuiltin(script)
+    }
+    try:
+        uid = await manager.start(
+            TaskMode.AUTO_PROXY,
+            {
+                0: {
+                    "uid": "-",
+                    "children": {0: {"uid": str(sid)}, 1: {"uid": str(second_sid)}},
+                }
+            },
+        )
+        run = manager.task_handler[uid]
+        await asyncio.wait_for(run.accomplish.wait(), 5)
+        assert run.error is None and run.task_info.status == "success"
+        assert second_checks == [False, True]
+    finally:
+        await downloads.shutdown_all()
+        await background.shutdown(timeout=3)
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_second_script_prefetch_does_not_block_first_script(
+    scheduler, monkeypatch, tmp_path
+):
+    """验证后续托管的未确认停写只跳过其预下载并记日志，不连坐前序无关托管，轮到自身准备时仍严格阻断。"""
+    from app.core.downloads import DownloadManager
+    from app.core.notify.lifecycle import NotificationTaskBase
+    from app.core.script_update_queue import report_script_task_completed
+    from app.models.schema import DownloadRequest
+    from app.task import prefetch
+    from app.utils.common.fluxdown_cli import FluxdownCancelUnconfirmed
+
+    manager, scripts, _, sid = scheduler
+    second_sid = scripts.add(
+        GeneralConfig, payload={"Info": {"Name": "hsr-unconfirmed"}}
+    )
+    await scripts.commit()
+
+    background = BackgroundTaskRegistry()
+    downloads = DownloadManager()
+
+    async def unsafe_transfer(*args):
+        raise FluxdownCancelUnconfirmed("daemon may still write")
+
+    downloads.initialize(
+        directory=tmp_path / "cache",
+        max_running=1,
+        attempts=1,
+        retry_delay=0,
+        background=background,
+        transfer=unsafe_transfer,
+    )
+    poison = DownloadRequest(url="https://example.test/hsr.zip", rid="v2.28.0")
+    assert downloads.request(poison, owner="previous-run")
+    assert (await downloads.wait(poison)).writer_unconfirmed
+    assert not await downloads.release(poison.cache_key, owner="previous-run")
+
+    monkeypatch.setattr(prefetch, "Downloads", downloads)
+    monkeypatch.setattr(prefetch, "PREFETCH_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(prefetch, "PREFETCH_POLL_SECONDS", 0.01)
+    entered = []
+    second_checked_unlocked = asyncio.Event()
+
+    class IsolatedBuiltin(Builtin, NotificationTaskBase):
+        @staticmethod
+        async def check_prefetch(config):
+            if config.uid != second_sid:
+                return []
+            if not config.is_locked:
+                second_checked_unlocked.set()
+            return [poison]
+
+        async def main_task(self):
+            target = scripts[self.script_info.script_id]
+            ticket = await NotificationTaskBase.lock_script_config(self, target)
+            try:
+                entered.append(target.uid)
+                if target.uid == sid:
+                    await self.script_info.set_state(status="运行")
+                    report_script_task_completed()
+                    await asyncio.wait_for(second_checked_unlocked.wait(), 3)
+                    await asyncio.sleep(0.05)
+                await super().main_task()
+            finally:
+                await target.unlock(ticket)
+
+    manager.manager_factories = {GeneralConfig: lambda script: IsolatedBuiltin(script)}
+    try:
+        uid = await manager.start(
+            TaskMode.AUTO_PROXY,
+            {
+                0: {
+                    "uid": "-",
+                    "children": {0: {"uid": str(sid)}, 1: {"uid": str(second_sid)}},
+                }
+            },
+        )
+        run = manager.task_handler[uid]
+        await asyncio.wait_for(run.accomplish.wait(), 5)
+        assert entered == [sid]
+        assert run.task_info.script_list[0].status == "完成"
+        assert run.task_info.script_list[1].status == "异常"
+        assert "预下载检测到未确认停写" in run.task_info.script_list[1].log
+        assert isinstance(run.error, FluxdownCancelUnconfirmed)
+        assert run.task_info.status == "error"
+        assert not scripts[sid].is_locked
+        assert not scripts[second_sid].is_locked
+    finally:
         await downloads.shutdown_all()
         await background.shutdown(timeout=3)
 

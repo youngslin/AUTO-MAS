@@ -177,3 +177,85 @@ async def test_desktop_prefetch_keeps_admission_day_and_restores_session(
     finally:
         desktop_process_target.reset(token)
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_start_isolates_unconfirmed_writer_per_script(monkeypatch, tmp_path):
+    """验证 PrefetchSession.start() 在检查和申请两处均按托管隔离 FluxdownCancelUnconfirmed。"""
+    from app.models.task import TaskScriptItem
+    from app.utils.common.fluxdown_cli import FluxdownCancelUnconfirmed
+
+    ok_entry = await activate_config(MaaConfig.build())
+    check_bad_entry = await activate_config(MaaConfig.build())
+    acquire_bad_entry = await activate_config(MaaConfig.build())
+    root, ok_script, _ = await create_runtime_tree(script_id=str(ok_entry.uid))
+    check_bad_uid = root.scripts.add(
+        TaskScriptItem,
+        payload={"info": {"script_id": str(check_bad_entry.uid), "name": "check-bad"}},
+    )
+    acquire_bad_uid = root.scripts.add(
+        TaskScriptItem,
+        payload={
+            "info": {"script_id": str(acquire_bad_entry.uid), "name": "acquire-bad"}
+        },
+    )
+    await root.scripts.commit()
+    check_bad_script = root.scripts[check_bad_uid]
+    acquire_bad_script = root.scripts[acquire_bad_uid]
+    monkeypatch.setattr(
+        Config,
+        "ScriptConfig",
+        {
+            ok_entry.uid: ok_entry,
+            check_bad_entry.uid: check_bad_entry,
+            acquire_bad_entry.uid: acquire_bad_entry,
+        },
+    )
+
+    registry = BackgroundTaskRegistry()
+    downloads = DownloadManager()
+    bad_req = DownloadRequest(url="https://example.test/poison.zip", rid="v1")
+    ok_req = DownloadRequest(url="https://example.test/ok.zip", rid="v1")
+
+    async def transfer(request, path, progress):
+        if request.url == bad_req.url:
+            raise FluxdownCancelUnconfirmed("still writing")
+        path.write_text("ok")
+
+    downloads.initialize(
+        directory=tmp_path / "cache",
+        max_running=2,
+        attempts=1,
+        retry_delay=0,
+        background=registry,
+        transfer=transfer,
+    )
+    assert downloads.request(bad_req, owner="old")
+    assert (await downloads.wait(bad_req)).writer_unconfirmed
+    assert not await downloads.release(bad_req.cache_key, owner="old")
+
+    async def check(entry):
+        if entry is check_bad_entry:
+            raise FluxdownCancelUnconfirmed("check unconfirmed")
+        if entry is acquire_bad_entry:
+            return [bad_req]
+        return [ok_req]
+
+    session = PrefetchSession(root, {}, downloads=downloads, check=check)
+    try:
+        await session.start()
+        assert ok_req.cache_key in session.requests
+        assert bad_req.cache_key not in session.requests
+        assert "预下载检测到未确认停写" in check_bad_script.log
+        assert "预下载检测到未确认停写" in acquire_bad_script.log
+        result = await downloads.wait(ok_req)
+        assert result.state == "succeeded"
+        # prepare() 对受影响托管仍严格抛出 FluxdownCancelUnconfirmed，不绕过文件写入保护。
+        with pytest.raises(FluxdownCancelUnconfirmed):
+            await session.prepare(check_bad_script, check_bad_entry)
+        with pytest.raises(FluxdownCancelUnconfirmed):
+            await session.prepare(acquire_bad_script, acquire_bad_entry)
+    finally:
+        await session.close()
+        await downloads.shutdown_all()
+        await registry.shutdown(timeout=2)

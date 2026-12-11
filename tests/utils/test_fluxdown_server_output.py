@@ -224,3 +224,157 @@ def test_cancel_timeout_only_discards_the_owned_transfer(monkeypatch, tmp_path, 
         assert key not in fluxdown_cli._load_task_map(cli)
         assert fluxdown_cli._server_daemon_data_dir(cli).parent == control
         assert fluxdown_cli._server.handle is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "post_pause_status"),
+    [
+        ("failed", 2),
+        ("failed", 4),
+        ("stall", 2),
+    ],
+)
+async def test_server_failed_and_stall_confirm_stop_and_raise_resumable(
+    monkeypatch, tmp_path, scenario, post_pause_status
+):
+    """验证 FluxDown 0.5.9+ 断网失败与停滞超时经暂停确认后抛 FluxdownResumableError，不误升格为 writer_unconfirmed。"""
+    from app.services.common.update import fluxdown as service_fluxdown
+
+    cli = tmp_path / "fluxdown.exe"
+    cli.write_bytes(b"cli")
+    destination = tmp_path / "package.zip"
+    paused = False
+    history: list[fluxdown_cli.FluxdownDownloadRecord] = []
+
+    monkeypatch.setattr(fluxdown_cli, "_server_data_dir", lambda _: tmp_path / "server")
+    monkeypatch.setattr(fluxdown_cli, "fluxdown_find_cli", lambda *_, **__: cli)
+    monkeypatch.setattr(
+        fluxdown_cli, "fluxdown_server_available", lambda *_, **__: True
+    )
+    monkeypatch.setattr(
+        fluxdown_cli,
+        "fluxdown_server_ensure",
+        lambda _: SimpleNamespace(gateway_port=12345, token="test"),
+    )
+
+    def run_cli(_cli, _env, args, timeout):
+        nonlocal paused
+        match args[0]:
+            case "add":
+                return 0, '["task-1"]'
+            case "pause":
+                paused = True
+                return 0, ""
+            case "info":
+                return 0, json.dumps({"version": "0.6.13"})
+            case "status":
+                if paused:
+                    return 0, json.dumps({"status": post_pause_status})
+                if scenario == "failed":
+                    return 0, json.dumps(
+                        {"status": 4, "errorMessage": "dns error (os error 11001)"}
+                    )
+                return 0, json.dumps(
+                    {"status": 1, "downloadedBytes": 0, "totalBytes": 100}
+                )
+            case _:
+                pytest.fail(f"Unexpected FluxDown command: {args[0]}")
+
+    monkeypatch.setattr(fluxdown_cli, "_run_cli", run_cli)
+
+    async def write_history(record):
+        history.append(record)
+
+    options = service_fluxdown.FluxdownOptions(
+        downloader="fluxdown",
+        source="",
+        cli_path=str(cli),
+        segments=4,
+        server_mode=True,
+    )
+    with pytest.raises(service_fluxdown.FluxdownResumableError):
+        await service_fluxdown.download_file(
+            "https://example.test/asset.zip",
+            destination,
+            timeout=0 if scenario == "stall" else 10,
+            options=options,
+            write_history=write_history,
+        )
+    assert paused
+    assert history and history[-1].status == "interrupted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["pause_failed", "old_version", "still_active"])
+async def test_server_failed_unconfirmed_stop_keeps_writer_unconfirmed(
+    monkeypatch, tmp_path, reason
+):
+    """验证 pause 失败、旧版引擎无暂停屏障或任务仍活跃时仍严格抛 FluxdownWriterUnconfirmed。"""
+    from app.services.common.update import fluxdown as service_fluxdown
+
+    cli = tmp_path / "fluxdown.exe"
+    cli.write_bytes(b"cli")
+    destination = tmp_path / "package.zip"
+    paused = False
+
+    monkeypatch.setattr(fluxdown_cli, "_server_data_dir", lambda _: tmp_path / "server")
+    monkeypatch.setattr(fluxdown_cli, "fluxdown_find_cli", lambda *_, **__: cli)
+    monkeypatch.setattr(
+        fluxdown_cli, "fluxdown_server_available", lambda *_, **__: True
+    )
+    monkeypatch.setattr(
+        fluxdown_cli,
+        "fluxdown_server_ensure",
+        lambda _: SimpleNamespace(gateway_port=12345, token="test"),
+    )
+
+    def run_cli(_cli, _env, args, timeout):
+        nonlocal paused
+        match args[0]:
+            case "add":
+                return 0, '["task-1"]'
+            case "pause":
+                paused = True
+                return (1, "err") if reason == "pause_failed" else (0, "")
+            case "info":
+                version = "0.5.8" if reason == "old_version" else "0.6.13"
+                return 0, json.dumps({"version": version})
+            case "status":
+                if paused and reason == "still_active":
+                    return 0, json.dumps({"status": 1})
+                return 0, json.dumps({"status": 4, "errorMessage": "dns error"})
+            case _:
+                pytest.fail(f"Unexpected FluxDown command: {args[0]}")
+
+    monkeypatch.setattr(fluxdown_cli, "_run_cli", run_cli)
+    if reason == "still_active":
+        # 仅替换 fluxdown_cli 模块引用的 time 对象，不影响 asyncio 事件循环时钟。
+        from itertools import count
+
+        ticks = count(step=5.0)
+        monkeypatch.setattr(
+            fluxdown_cli,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: next(ticks),
+                sleep=lambda _: None,
+                time=fluxdown_cli.time.time,
+                strftime=fluxdown_cli.time.strftime,
+            ),
+        )
+
+    options = service_fluxdown.FluxdownOptions(
+        downloader="fluxdown",
+        source="",
+        cli_path=str(cli),
+        segments=4,
+        server_mode=True,
+    )
+    with pytest.raises(service_fluxdown.FluxdownWriterUnconfirmed):
+        await service_fluxdown.download_file(
+            "https://example.test/asset.zip",
+            destination,
+            timeout=10,
+            options=options,
+        )

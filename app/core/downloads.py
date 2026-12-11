@@ -8,6 +8,7 @@ import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -260,6 +261,7 @@ class _Artifact:
     method: str = ""
     resume_request: DownloadRequest | None = None
     discard_pending: bool = False
+    stop_confirmed: bool = False
 
 
 @dataclass
@@ -399,7 +401,10 @@ class DownloadManager:
         obsolete = [
             previous
             for previous in entry.artifacts.values()
-            if previous.snapshot.state == "cancelled"
+            if (
+                previous.snapshot.state == "cancelled"
+                or (previous.stop_confirmed and previous.discard_pending)
+            )
             and (previous is not old or not resume)
         ]
         artifact = _Artifact(
@@ -454,7 +459,7 @@ class DownloadManager:
                 await self._discard_partial(previous)
             except (_utils_fluxdown_cli.FluxdownDiscardError, OSError) as error:
                 if (
-                    previous.resume_request is None
+                    not previous.stop_confirmed
                     or previous.snapshot.writer_unconfirmed
                     or previous.path.parent == artifact.path.parent
                 ):
@@ -476,6 +481,7 @@ class DownloadManager:
                     await self._transfer(request, artifact.path, progress)
                 except _utils_fluxdown_cli.FluxdownCancelConfirmed:
                     artifact.resume_request = request
+                    artifact.stop_confirmed = True
                     raise
                 finally:
                     download_observer.reset(observer_token)
@@ -607,6 +613,62 @@ class DownloadManager:
         ]
         return [self.query(request) for request in requests]
 
+    async def recheck_unconfirmed(self, cache_key: str | None = None) -> bool:
+        """按需复检已标记 writer_unconfirmed 的产物；无未确认项时零开销直接返回 True。"""
+        entries = (
+            [entry]
+            if cache_key is not None
+            and (entry := self._entries.get(cache_key)) is not None
+            else []
+            if cache_key is not None
+            else list(self._entries.values())
+        )
+        unconfirmed = [
+            artifact
+            for entry in entries
+            for artifact in [*entry.artifacts.values(), *entry.retired]
+            if artifact.snapshot.writer_unconfirmed
+        ]
+        if not unconfirmed:
+            return True
+        cli = Path(Config.setting.Update.FluxdownPath or "")
+        search_dirs = (
+            Config.install_path / "res" / "fluxdown-cli",
+            Config.resource_path / "fluxdown-cli",
+        )
+        all_clear = True
+        for artifact in unconfirmed:
+            if artifact.handle is not None:
+                all_clear = False
+                continue
+            try:
+                async with _utils_fluxdown_cli.fluxdown_destination_lock(
+                    cli, artifact.path
+                ):
+                    stopped = await _utils_fluxdown_cli._to_thread_strong(
+                        partial(
+                            _utils_fluxdown_cli.fluxdown_server_recheck_stopped,
+                            cli,
+                            artifact.request.url,
+                            artifact.path,
+                            search_dirs=search_dirs,
+                        ),
+                        propagate_cancel=True,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(f"复检未确认停写下载失败: {type(error).__name__}")
+                stopped = False
+            if stopped:
+                artifact.snapshot.writer_unconfirmed = False
+                artifact.stop_confirmed = True
+                if artifact.snapshot.state != "succeeded":
+                    artifact.discard_pending = True
+            else:
+                all_clear = False
+        return all_clear
+
     async def release(self, url: str, *, owner: str) -> bool:
         """按自定义 key 或原 URL 释放使用者引用，最后一次释放取消未完成轮次并等待停写。"""
         entry = self._entries.get(url)
@@ -624,7 +686,8 @@ class DownloadManager:
             if artifact.handle is not None:
                 await artifact.handle.wait_done()
         if any(item.snapshot.writer_unconfirmed for item in artifacts):
-            return False
+            if not await self.recheck_unconfirmed(url):
+                return False
         entry.touched = monotonic()
         self._evict()
         return True
@@ -683,7 +746,8 @@ class DownloadManager:
             if artifact.handle is not None:
                 await artifact.handle.wait_done()
         if any(artifact.snapshot.writer_unconfirmed for artifact in artifacts):
-            return False
+            if not await self.recheck_unconfirmed():
+                return False
         if self._root is not None:
             remove_tree(self._root, missing_ok=True)
         self._entries.clear()

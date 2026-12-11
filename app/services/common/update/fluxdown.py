@@ -388,6 +388,9 @@ async def _download_via_fluxdown(
                     proxy_str=proxy_str,
                     action="记录下载中断并退出",
                     write_history=write_history,
+                    other_only=isinstance(
+                        exc, _utils_fluxdown_cli.FluxdownServerInterrupted
+                    ),
                 )
                 count = await _utils_fluxdown_cli._to_thread_strong(
                     _utils_fluxdown_cli.fluxdown_server_mark_failure,
@@ -555,9 +558,10 @@ async def _ensure_can_downgrade(
     proxy_str: str | None,
     action: str,
     write_history: HistoryWriter | None,
+    other_only: bool = False,
 ) -> None:
     """降级前的统一门槛：确认旧任务已停止才放行，否则记失败并抛可续传错误。"""
-    if await _can_downgrade(cli_path, url, destination):
+    if await _can_downgrade(cli_path, url, destination, other_only=other_only):
         return
     await _block_downgrade(
         cli_path,
